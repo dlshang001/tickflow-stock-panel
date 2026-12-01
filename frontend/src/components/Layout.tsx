@@ -499,7 +499,7 @@ export function Layout() {
   // 数据同步状态轮询: 有活跃 job 时「数据」菜单项显示转圈。
   // 标签页隐藏时 TanStack 默认暂停轮询 — 转圈提示只在页面可见时有意义, 不再强制后台轮询
   const { data: pipelineJobs } = useQuery({
-    queryKey: QK.pipelineJobs,
+    queryKey: QK.pipelineJobsList(1),
     queryFn: () => api.pipelineJobs(1),
     refetchInterval: (query) => (query.state.data?.active_id ? 2000 : 15000),
   })
@@ -722,6 +722,7 @@ export function Layout() {
                 {!itemRail && (
                   <>
                     <span className="tsp-nav-label">{label}</span>
+                    {to === '/monitor' && <MonitorBadge active={isActive} />}
                     {arch === 'ext' && <span className="tsp-nav-tag tsp-sidebar-note font-mono" aria-hidden="true">EXT</span>}
                     {badge && <span className="tsp-nav-tag tsp-sidebar-warning">{badge}</span>}
                     {to === '/data' && isDataSyncing && (
@@ -730,7 +731,6 @@ export function Layout() {
                     {to === '/data' && !isDataSyncing && dataSyncJustDone && (
                       <CheckCircle2 className="tsp-sidebar-success h-3.5 w-3.5 shrink-0" aria-label="同步完成" />
                     )}
-                    {to === '/monitor' && <MonitorBadge active={isActive} />}
                   </>
                 )}
               </>

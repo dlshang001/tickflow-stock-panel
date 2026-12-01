@@ -57,6 +57,8 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 **Modelflare** 是「自定义」后的第一个预设。选择后填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
 
+**OpenDesign Go** 作为可选预设提供 OpenAI Chat Completions 兼容接口，选择后自动预置 `https://amr-link.open-design.ai/v1` 与默认示例模型 `deepseek-v4.1-flash`（可按账号可用模型修改）。在 [OpenDesign Go](https://go.open-design.ai/) 订阅并参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key 后填入测试并保存即可。
+
 ```ini
 AI_PROVIDER=openai_compat              # openai_compat | ollama
 AI_BASE_URL=https://api.deepseek.com/v1
@@ -81,7 +83,7 @@ AI_DAILY_TOKEN_BUDGET=500000           # 每日 token 预算上限
 ## 服务
 
 ```ini
-HOST=0.0.0.0          # 开发服务监听地址 / Docker 主机绑定地址
+HOST=127.0.0.1        # Docker 默认仅发布到本机；预置密码后可改为 0.0.0.0 共享
 PORT=3018             # 开发后端端口 / Docker 主机映射端口
 LOG_LEVEL=INFO        # DEBUG | INFO | WARNING | ERROR
 ```
@@ -124,7 +126,7 @@ DATA_DIR=./data       # Parquet / DuckDB 数据存储目录
 AUTH_PASSWORD='你的密码'  # 至少 6 位;仅首次生效,已设过则不覆盖
 ```
 
-面板首次设置访问密码时,出于安全考虑**仅允许本机或内网访问**(防公网陌生人抢先设置锁死面板)。公网服务器部署可通过此环境变量预置首个密码。
+浏览器首次设密仅允许服务器本机回环地址。Docker、局域网或公网服务器部署可通过此环境变量预置首个密码。
 密码建议使用单引号包裹，Docker 启动时会把整个原始 `.env` 只读挂载到容器内 `/app/.env`，兼容已有的未加引号配置。容器可以读取其中的密钥但不能修改该文件，请保持主机文件权限为 `600` 并仅运行可信镜像。
 
 详细步骤、SSH 转发方案、重置密码方法见 [deployment.md → 访问密码设置](./deployment.md#访问密码设置公网部署必读)。

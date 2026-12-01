@@ -68,11 +68,22 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   if (!isFormData) headers['Content-Type'] = 'application/json'
   // 合并调用方传入的 headers (此前会被整体覆盖丢弃)
   Object.assign(headers, fetchInit.headers as Record<string, string> | undefined)
-  // 自带 signal 的调用方 (上传/串行队列) 由其自行控制中止; 其余走默认超时。
-  const ctl = timeoutMs == null || fetchInit.signal ? undefined : new AbortController()
+  // 同时支持调用方主动取消 (如切股 AbortSignal) 与默认防挂起超时:
+  // 只有超时触发时才弹超时提示，调用方主动取消原样抛出 AbortError 供 TanStack Query 静默取消。
+  const callerSignal = fetchInit.signal ?? undefined
+  const ctl = timeoutMs != null ? new AbortController() : undefined
   const timeoutSeconds = Math.round((timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) / 1000)
+  let timedOut = false
   let timer: number | undefined
-  if (ctl && timeoutMs != null) timer = window.setTimeout(() => ctl.abort(), timeoutMs)
+  const onCallerAbort = () => ctl?.abort(callerSignal?.reason)
+  if (ctl) {
+    if (callerSignal?.aborted) {
+      ctl.abort(callerSignal.reason)
+    } else {
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+      timer = window.setTimeout(() => { timedOut = true; ctl.abort() }, timeoutMs!)
+    }
+  }
   let res: Response
   try {
     res = await fetch(`${BASE}${path}`, {
@@ -81,7 +92,7 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
       ...(ctl ? { signal: ctl.signal } : {}),
     })
   } catch (err) {
-    if (ctl && err instanceof DOMException && err.name === 'AbortError') {
+    if (timedOut && err instanceof DOMException && err.name === 'AbortError') {
       const msg = `请求超时（${timeoutSeconds}s）· ${path.split('?')[0]}`
       if (!quiet) toast(msg, 'error')
       throw new ApiError(msg, 0)
@@ -89,6 +100,7 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     throw err
   } finally {
     if (timer !== undefined) window.clearTimeout(timer)
+    callerSignal?.removeEventListener('abort', onCallerAbort)
   }
   if (!res.ok) {
     let detail = ''
@@ -3566,12 +3578,13 @@ export const api = {
   redetectCapabilities: () =>
     request<CapabilitiesResponse>('/api/capabilities/redetect', { method: 'POST' }),
 
-  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string) =>
+  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string, signal?: AbortSignal) =>
     request<KlineDailyResponse>(
       (dateRange
         ? `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
         : `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`)
       + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : ''),
+      signal ? { signal } : undefined,
     ),
   klineDailyLatest: (symbol: string) =>
     request<KlineDailyLatestResponse>(
@@ -3598,7 +3611,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(symbols),
     }),
-  klineMinute: (symbol: string, date?: string, live?: boolean) =>
+  klineMinute: (symbol: string, date?: string, live?: boolean, signal?: AbortSignal) =>
     request<{
       symbol: string
       name?: string
@@ -3615,8 +3628,9 @@ export const api = {
       prev_close?: number | null
     }>(
       `/api/kline/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${live ? '&live=1' : ''}`,
+      signal ? { signal } : undefined,
     ),
-  klineMinuteRange: (symbol: string, days = 10) =>
+  klineMinuteRange: (symbol: string, days = 10, signal?: AbortSignal) =>
     request<{
       symbol: string
       name?: string
@@ -3626,6 +3640,7 @@ export const api = {
       source: 'local' | 'none'
     }>(
       `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}`,
+      signal ? { signal } : undefined,
     ),
   indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }) =>
     request<{
@@ -3666,10 +3681,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ...(days ? { days } : {}), ...(extend ? { extend: true } : {}) }),
     }),
+  syncMinuteRange: (startDate: string, endDate: string) =>
+    request<{ status: string; job_id: string }>('/api/kline/sync_minute', {
+      method: 'POST',
+      body: JSON.stringify({ start_date: startDate, end_date: endDate }),
+      quiet: true,
+    }),
   syncMinuteSingle: (symbol: string, days?: number) =>
     request<{ status: string; symbol: string; rows: number }>('/api/kline/sync_minute_single', {
       method: 'POST',
       body: JSON.stringify({ symbol, ...(days != null ? { days } : {}) }),
+    }),
+  reloadMinuteDay: (date: string, symbols: string[]) =>
+    request<{ status: string; job_id: string }>('/api/kline/reload_minute_day', {
+      method: 'POST',
+      body: JSON.stringify({ date, symbols }),
     }),
   repairMinuteGaps: (targets: Pick<MinuteGapRow, 'symbol' | 'date'>[] | string[]) =>
     request<{ status: string; job_id: string }>('/api/kline/repair_minute_gaps', {
@@ -4303,6 +4329,24 @@ export const api = {
   extDataList: () =>
     request<{ items: ExtDataConfig[] }>('/api/ext-data'),
 
+  extDataCollectors: () =>
+    request<{ items: ExtCollectorItem[] }>('/api/ext-data/collectors'),
+
+  /**
+   * 跨扩展调用已注册后端扩展路由 (`/api/extensions/<extensionId>/<path>`),
+   * 供源码扩展与运行时 Page Pack 通过 `ctx.api` 复用同源鉴权、超时与错误处理。
+   */
+  extensionRequest: <T = unknown>(extensionId: string, path: string, init?: RequestOptions) => {
+    if (!/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/.test(extensionId)) {
+      return Promise.reject(new ApiError(`非法扩展 ID: ${extensionId}`, 400))
+    }
+    const cleanPath = path.replace(/^\/+/, '')
+    if (!cleanPath || cleanPath.includes('..') || /^[a-z]+:/i.test(cleanPath)) {
+      return Promise.reject(new ApiError(`非法扩展路径: ${path}`, 400))
+    }
+    return request<T>(`/api/extensions/${encodeURIComponent(extensionId)}/${cleanPath}`, init)
+  },
+
   extDataRows: (id: string, opts?: { date?: string; limit?: number; columns?: string[] }) => {
     const qs = new URLSearchParams()
     if (opts?.date) qs.set('date', opts.date)
@@ -4552,7 +4596,7 @@ export const api = {
     ),
 
   extDataPullConfig: (id: string, body: {
-    url: string; method?: string; headers?: Record<string, string>; body?: string;
+    url: string; collector?: string | null; collector_params?: Record<string, unknown> | null; method?: string; headers?: Record<string, string>; body?: string;
     response_path?: string; field_map?: Record<string, string>;
     schedule_minutes?: number; enabled?: boolean;
     /** 间隔秒数 (10~2592000): 配置后优先于 schedule_minutes; null=沿用分钟值 */
@@ -4599,7 +4643,7 @@ export const api = {
     ),
 
   extDataPullRun: (id: string, timeoutSeconds?: number) =>
-    request<{ status: string; rows: number; date: string }>(
+    request<{ status: string; rows: number; date: string; message?: string; partial_errors?: string[] }>(
       `/api/ext-data/${id}/pull/run`,
       { method: 'POST', timeoutMs: extPullTimeoutMs(timeoutSeconds) },
     ),
@@ -5438,6 +5482,10 @@ export interface PipelineJob {
     requested_gaps?: number
     remaining_gaps?: number
     minute_rows?: number
+    minute_added?: number
+    minute_updated?: number
+    minute_received?: number
+    minute_missing?: number
     skipped_stages?: string[]
   } | null
   error: string | null
@@ -5572,8 +5620,30 @@ export interface ExtPullAuth {
   key_ref?: string
 }
 
+export interface ExtCollectorParamSchema {
+  type?: 'float' | 'int' | 'string' | 'bool' | string
+  label?: string
+  default?: unknown
+  min?: number
+  max?: number
+}
+
+export interface ExtCollectorItem {
+  id: string
+  extension_id: string
+  label: string
+  description: string
+  default_mode: 'snapshot' | 'timeseries'
+  default_fields: ExtDataField[]
+  params_schema: Record<string, ExtCollectorParamSchema>
+}
+
 export interface PullConfig {
   url: string
+  /** 扩展采集器 ID (如 "auction_scan.market_925"); 与 url 二选一 */
+  collector?: string | null
+  /** 扩展采集器自定义参数 (透传给后端 ExtCollectorContext.params) */
+  collector_params?: Record<string, unknown> | null
   method: string
   headers?: Record<string, string>
   body?: string | null
@@ -5705,6 +5775,8 @@ export interface ExtDataConfig {
   plate?: { date: string; plates: number; from: string; to: string; granularity: 'intraday' | 'daily' } | null
   /** 生效序列粒度 (显式声明 > 数据形态判断): intraday | daily; snapshot 表为 null */
   granularity_effective?: 'intraday' | 'daily' | null
+  /** 当前是否处于采集中 (服务端内存状态，重启归零) */
+  running?: boolean
   pull?: PullConfig | null
 }
 
@@ -5727,6 +5799,8 @@ export interface ExtDataRowsResult {
   label: string
   mode: 'snapshot' | 'timeseries'
   date: string | null
+  /** 时序表已有分区日期列表 (按日期倒序 YYYY-MM-DD) */
+  dates?: string[]
   total: number
   limit: number
   fields: ExtDataField[]

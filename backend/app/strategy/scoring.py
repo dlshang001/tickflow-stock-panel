@@ -5,6 +5,8 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 import polars as pl
+from tivelo_backtest.research.scoring import factor_cache_formula
+from tivelo_backtest.research.scoring import scoring_value_expr as research_scoring_value_expr
 
 from app.factors.registry import factor_calculation_order, factor_warmup_bars
 from app.factors.registry import (
@@ -97,6 +99,8 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
     dependencies = VIRTUAL_SCORING_DEPENDENCIES.get(name)
     if dependencies is None or not dependencies.issubset(available):
         return None
+    if name in {"vwap_bias", "log_float_mv"}:
+        return research_scoring_value_expr(available, name)
     if name.startswith("ma") and name.endswith("_bias"):
         period = name.removeprefix("ma").removesuffix("_bias")
         if period.isdigit():
@@ -175,9 +179,6 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
             .otherwise(None)
             .over("symbol")
         )
-    if name == "vwap_bias":
-        vwap = _ratio(pl.col("amount"), pl.col("volume") * 100.0)
-        return _relative(pl.col("close"), vwap)
     if name == "vol_trend_5_60":
         fast = pl.col("volume").rolling_mean(5)
         slow = pl.col("volume").rolling_mean(60)
@@ -187,13 +188,6 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
         hit = (pl.col("consecutive_limit_ups").fill_null(0) > 0).cast(pl.Float64)
         return hit.rolling_sum(window, min_samples=window).over("symbol")
     # ── 扩充批次 (2026-09-05): 全部滚动窗口默认 min_samples=窗口长 (fail-closed) ──
-    if name == "log_float_mv":
-        # 换手率 = 成交量/流通股本 → 股本 = volume/turnover_rate, 市值 = close x 股本
-        return (
-            pl.when((pl.col("turnover_rate") > 0) & (pl.col("volume") > 0))
-            .then((pl.col("close") * pl.col("volume") / pl.col("turnover_rate")).log())
-            .otherwise(None)
-        )
     if name == "momentum_120d":
         return _relative(
             pl.col("close"),
@@ -310,7 +304,8 @@ def _materialize_scoring_layer(frame: pl.DataFrame, names: Collection[str]) -> p
         spec = _registry_get_factor(str(name))
         if spec is None or spec.kind != "custom" or name in frame.columns:
             continue
-        if getattr(spec, "lang", "dsl") == "python":
+        lang = getattr(spec, "lang", "dsl")
+        if lang == "python":
             compiled = compile_python_expression_cached(spec.formula_text)
         else:
             compiled = compile_formula_cached(spec.formula_text)
@@ -319,7 +314,7 @@ def _materialize_scoring_layer(frame: pl.DataFrame, names: Collection[str]) -> p
         if compiled.frame_transform is None:
             continue
         key = cache_key(
-            str(name), spec.formula_text, spec.version, frame,
+            str(name), factor_cache_formula(spec.formula_text, lang), spec.version, frame,
             spec.inputs | ({"symbol", "date"} & set(frame.columns)),
         )
         if key is not None:
