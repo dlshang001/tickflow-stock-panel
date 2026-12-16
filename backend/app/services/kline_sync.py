@@ -40,6 +40,7 @@ from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.repository import KlineRepository, replace_with_retry
+from app.repository.minute_mixin import MINUTE_KEYS, merge_minute_rows
 from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.client import get_client
@@ -807,11 +808,33 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
 
 # ===== 分钟 K 同步 =====
 
+def _merge_minute_partition(existing: pl.DataFrame, incoming: pl.DataFrame) -> pl.DataFrame:
+    """复用分区的排序，只对新增分钟排序。同键仍取最后一行。"""
+    keys = MINUTE_KEYS
+    old_symbols = existing["symbol"]
+    symbol = pl.col("symbol")
+    stamp = pl.col("datetime")
+    if (
+        existing.schema != incoming.schema
+        or old_symbols.null_count()
+        or not old_symbols.is_sorted()
+        or existing.select(((symbol == symbol.shift()) & (stamp < stamp.shift())).any()).item()
+    ):
+        return merge_minute_rows(existing, incoming).sort(keys)
+
+    added = incoming.sort(keys, maintain_order=True)
+    merged = existing.merge_sorted(added, key=keys, maintain_order=True)
+    # 同键旧行在新行前面。只清理本轮触及标的的重复键，保留其他旧行。
+    repeated_key = (symbol == symbol.shift(-1)) & (stamp == stamp.shift(-1))
+    touched = symbol.is_in(added["symbol"].unique().implode())
+    return merged.filter(~(repeated_key & touched).fill_null(False))
+
+
 def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only: bool = False) -> int:
     """按日期原子合并。普通同步返回写入分区行数，定日修补与旧分区迁移只统计新增。"""
     if df.is_empty():
         return 0
-    keys = ["symbol", "datetime"]
+    keys = MINUTE_KEYS
     df = df.drop_nulls(keys)
     if df.is_empty():
         return 0
@@ -831,17 +854,13 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only:
                 incoming = incoming.join(existing_keys, on=keys, how="anti")
                 if incoming.is_empty():
                     continue
-                merged = pl.concat([existing, incoming], how="diagonal_relaxed")
+                merged = pl.concat([existing, incoming], how="diagonal_relaxed").sort(keys)
             else:
-                # 普通同步允许更新已存在的分钟，只对触及的标的去重。
-                touched = pl.col("symbol").is_in(incoming["symbol"].unique().to_list())
-                updated = pl.concat([existing.filter(touched), incoming], how="diagonal_relaxed")
-                merged = pl.concat([existing.filter(~touched), updated.unique(subset=keys, keep="last")],
-                                   how="diagonal_relaxed")
+                merged = _merge_minute_partition(existing, incoming)
         else:
-            merged = incoming
+            merged = (incoming if missing_only else merge_minute_rows(pl.DataFrame(), incoming)).sort(keys)
         out.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_parquet(merged.sort(keys), out)
+        _atomic_write_parquet(merged, out)
         written += incoming.height if missing_only else merged.height
     return written
 
@@ -1071,7 +1090,7 @@ def sync_minute_batch(
             batch_size=batch_size, rpm=rpm, count=count,
             segment_trading_days=segment_trading_days, raw_basis=raw_basis,
         ),
-        minute_client=get_client(), minute_call=_sdk_call_with_deadline,
+        minute_call=_sdk_call_with_deadline,
         minute_progress=on_chunk_done,
     )
     stream = provider.iter_minute(symbols, start_time, end_time, asset_type=asset_type)
@@ -1146,7 +1165,7 @@ def fetch_intraday_monitor_batch(
     start_time = now.replace(hour=9, minute=25, second=0, microsecond=0)
     source = support["source"]
     if source in {"custom_minute", "minute_batch"}:
-        limits = capset.limits(Cap.KLINE_MINUTE_BATCH) if capset and capset.has(Cap.KLINE_MINUTE_BATCH) else None
+        limits = resolve_limit(capset, Cap.KLINE_MINUTE_BATCH) if capset else None
         return sync_minute_batch(
             symbols, start_time=start_time, end_time=now,
             batch_size=limits.batch if limits else None,
@@ -1429,21 +1448,18 @@ def _fetch_minute_single(
     if not capset.has(Cap.KLINE_MINUTE_BY_SYMBOL):
         return pl.DataFrame()
 
-    tf = get_client()
+    # 单股也使用分钟批量端点，和同步任务共用数据源的请求预算与历史窗口。
+    from app.data_providers.tickflow_provider import TickFlowMinuteOptions, TickFlowProvider
+
+    limit = resolve_limit(capset, Cap.KLINE_MINUTE_BATCH)
+    provider = TickFlowProvider(
+        minute_options=TickFlowMinuteOptions(batch_size=1, rpm=limit.rpm, raw_basis=raw_basis),
+    )
     try:
-        raw = tf.klines.batch(
-            [symbol], period="1m",
-            start_time=_datetime_to_ms(start_time),
-            end_time=_datetime_to_ms(end_time),
-            count=10000,
-            adjust="none" if raw_basis else "forward",
-            as_dataframe=False, show_progress=False,
-        )
-    except Exception as e:
+        return provider.get_minute([symbol], start_time, end_time, asset_type=asset_type)
+    except ProviderRequestError as e:
         logger.warning("fetch_minute_single(%s, %s) failed: %s", symbol, trade_date, e)
         return pl.DataFrame()
-
-    return _normalize_minute(_compact_klines_to_df(raw, default_symbol=symbol))
 
 
 def fetch_adj_factor_single(
@@ -1708,6 +1724,16 @@ def sync_and_persist_minute(
             if repair_date is not None:
                 written += _write_minute_partition(seg_df, minute_dir, missing_only=True)
             else:
+                pending = getattr(repo, "_pending_stock_minutes", None) if asset_type == "stock" else None
+                if (pending is not None and not seg_df.is_empty() and seg_df.select(
+                    (pl.col("datetime").dt.date() == pending.day).any(),
+                ).item()):
+                    # 先并入未写盘分钟，再让补拉结果覆盖相同的键，避免延迟写盘回滚补拉。
+                    if pending.raw_basis == raw_basis:
+                        seg_df = pl.concat([pending.bars, seg_df], how="diagonal_relaxed")
+                    written += _write_minute_partition(seg_df, minute_dir)
+                    repo.invalidate_live_minute_cache()
+                    return
                 written += _write_minute_partition(seg_df, minute_dir)
 
     segment_days = preferences.get_minute_sync_segment_days()

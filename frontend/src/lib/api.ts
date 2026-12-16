@@ -5,6 +5,7 @@
 
 import { toast } from '@/components/Toast'
 import type { NavLayout } from './navLayout'
+import type { ScreenerColumnProfiles } from './screenerColumnProfiles'
 import type { StockInfoBarLayout } from './stock-info-fields'
 import type { ChartIndicatorDefinition, ChartIndicatorLibrary, IndicatorEvaluation, IndicatorEvaluationRequest, IndicatorImportPreview, IndicatorLibraryResponse, IndicatorPackage } from './custom-chart-indicators'
 import type { EngineCalendarPreset, EngineInputCatalog, EngineJobPlan, EngineJobPreview, EngineJobRecord, EngineJobRequest, EngineResearchReport, EngineScheduleCalendar, EngineScheduleDelivery, EngineScheduleRecord, EngineScheduleRequest, EngineSnapshotSummary } from './engineJobTypes'
@@ -284,6 +285,8 @@ export interface MinuteKlineRow {
   close: number
   volume: number
   amount: number | null
+  /** 历史成交均价转为分钟价格的比例。省略表示同口径，null 表示无法确认。 */
+  vwap_factor?: number | null
 }
 
 export interface MinuteKlineSession {
@@ -941,6 +944,22 @@ export interface StrategyDetail {
   research_only?: boolean
   library?: StrategyLibraryInfo | null
   execution_backend: 'polars_expr' | 'matrix_native' | 'python_history_legacy' | 'composite' | 'minute_filter'
+  entry_execution?: 'post_auction'
+  minute_entry?: 'next_minute_limit'
+  minute_exit?: string
+  minute_display?: {
+    entry_label?: string
+    entry_hint?: string
+    exit_label?: string
+    exit_hint?: string
+    summary?: string
+    timing_note?: string
+    signals?: Record<string, string>
+    options?: { days: number; label: string; hint?: string; rule?: string }[]
+    preset?: { capital: number; positions: number; exposure: number; label: string }
+  }
+  minute_position_limit?: number
+  exit_on_entry_seal?: boolean
   asset_types: string[]
   timeframes: string[]
   version: string
@@ -956,6 +975,8 @@ export interface StrategyDetail {
   minute_exit_trigger_supported_signals: string[]
   stop_loss: number | null
   take_profit: number | null
+  hold_limit_up?: boolean
+  take_profit_mode?: 'intraday' | 'close'
   trailing_stop: number | null
   trailing_take_profit_activate: number | null
   trailing_take_profit_drawdown: number | null
@@ -1977,6 +1998,12 @@ export interface StrategyBacktestTrade {
   symbol: string
   name?: string
   entry_date: string
+  entry_fill_time?: string
+  entry_signal_time?: string
+  entry_order_time?: string
+  exit_signal_time?: string
+  exit_fill_time?: string
+  exit_fills?: { date: string; time: string; price: number; shares: number; value: number }[]
   exit_date: string
   entry_price: number
   exit_price: number
@@ -2033,7 +2060,7 @@ export interface BacktestEvidence {
   }
   reproducibility_sha256: string
   lookahead: {
-    status: 'passed' | 'failed' | 'partial' | 'error' | 'insufficient' | 'cancelled'
+    status: 'passed' | 'failed' | 'partial' | 'error' | 'insufficient' | 'cancelled' | 'skipped'
     sampled: boolean
     differences: number
     checks: BacktestEvidenceCheck[]
@@ -2087,6 +2114,8 @@ export interface StrategyBacktestResult {
     exit_signals: string[]
     stop_loss: number | null
     take_profit: number | null
+    hold_limit_up?: boolean
+    take_profit_mode?: 'intraday' | 'close'
     trailing_stop: number | null
     trailing_take_profit_activate: number | null
     trailing_take_profit_drawdown: number | null
@@ -2436,6 +2465,7 @@ export interface ApiTokenRecord {
   id: string
   name: string
   scopes: string[]
+  local_mcp?: boolean
   created_at: string
   last_used_at?: string | null
   revoked: boolean
@@ -2543,9 +2573,24 @@ export interface ConfigBackupApplyResult {
   reload_hints: Record<string, boolean>
 }
 
+export interface StockPreviewPeriodsPref {
+  default_period: string
+  pinned: string[]
+  menu: string[]
+  custom: { id: string; unit: 'day' | 'minute'; multiplier: number; label: string }[]
+  side_intraday: 'daily_only' | 'always' | 'off'
+  side_panel?: string
+  side_indicator_mode?: 'compact' | 'custom'
+  side_auto_pairs?: Record<string, string>
+}
+
+export type StockPreviewSidePrefs = Pick<StockPreviewPeriodsPref, 'side_panel' | 'side_indicator_mode' | 'side_auto_pairs'>
+
 export interface Preferences {
   /** 个股详情日 K 首屏显示根数 */
   stock_preview_daily_bars?: number
+  /** 个股详情周期与布局配置 */
+  stock_preview_periods?: StockPreviewPeriodsPref
   stock_info_bar_layout?: StockInfoBarLayout | null
   realtime_quotes_enabled: boolean
   watchlist_groups_in_nav: boolean
@@ -2624,6 +2669,8 @@ export interface Preferences {
   assistant_auto_approve_actions: boolean
   /** AI 助手打开时是否显示毛玻璃遮罩, 点击遮罩关闭 (默认 true) */
   assistant_mask_enabled: boolean
+  /** 侧栏指数分时是否计算并显示等权黄线 (默认 true) */
+  index_intraday_equal_weight_enabled?: boolean
   minute_intraday_refresh: boolean
   minute_intraday_refresh_interval: number
   monitor_ext_fields: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }
@@ -3043,10 +3090,10 @@ export const api = {
     request<{ tokens: ApiTokenRecord[] }>('/api/settings/api-tokens'),
 
   /** 创建 Token — 明文只在本次响应出现一次 */
-  apiTokenCreate: (name: string, scopes: string[]) =>
+  apiTokenCreate: (name: string, scopes: string[], local_mcp = false) =>
     request<{ token: ApiTokenRecord; plaintext: string }>('/api/settings/api-tokens', {
       method: 'POST',
-      body: JSON.stringify({ name, scopes }),
+      body: JSON.stringify({ name, scopes, local_mcp }),
     }),
 
   apiTokenRevoke: (id: string) =>
@@ -3059,6 +3106,14 @@ export const api = {
     request<{ stock_preview_daily_bars: number }>('/api/settings/preferences/stock-preview', {
       method: 'PUT', body: JSON.stringify({ stock_preview_daily_bars: bars }), quiet: true,
     }),
+  updateStockPreviewPreferences: (patch: {
+    stock_preview_daily_bars?: number
+    stock_preview_periods?: StockPreviewPeriodsPref | StockPreviewSidePrefs
+  }) =>
+    request<{ stock_preview_daily_bars?: number; stock_preview_periods?: StockPreviewPeriodsPref }>(
+      '/api/settings/preferences/stock-preview',
+      { method: 'PUT', body: JSON.stringify(patch), quiet: true },
+    ),
   updateStockInfoBarLayout: (layout: StockInfoBarLayout, onlyIfUnset = false) =>
     request<{ stock_info_bar_layout: StockInfoBarLayout }>(
       '/api/settings/preferences/stock-info-bar' + (onlyIfUnset ? '?only_if_unset=true' : ''),
@@ -3187,8 +3242,7 @@ export const api = {
       { method: 'DELETE' },
     ),
   savePluginKey: (plugin: string, apiKey: string) => {
-    // 先探后存: 后端用候选 Key 实探一次。HTTP 型源秒级; 子进程实探型源(如 TdxQuant
-    // 冷启动 DLL + 预热 + 实探)实测 ~35s, 超时给到 75s 兼顾最坏情况, 报错可读。
+    // 后端保存前会用候选 Key 验证连接，为插件的网络请求预留时间。
     return request<PluginKeyResult>('/api/settings/plugin-key', {
       method: 'POST',
       body: JSON.stringify({ plugin, api_key: apiKey }),
@@ -3331,6 +3385,11 @@ export const api = {
     request<{ watchlist_groups_in_nav: boolean }>('/api/settings/preferences/watchlist-groups-in-nav', {
       method: 'PUT',
       body: JSON.stringify({ watchlist_groups_in_nav: enabled }),
+    }),
+  updateIndexIntradayEqualWeight: (enabled: boolean) =>
+    request<{ index_intraday_equal_weight_enabled: boolean }>('/api/settings/preferences/index-intraday-equal-weight', {
+      method: 'PUT',
+      body: JSON.stringify({ index_intraday_equal_weight_enabled: enabled }),
     }),
   quoteStatus: () =>
     request<{
@@ -3601,6 +3660,12 @@ export const api = {
     }),
 
   // 策略结果列表列配置
+  screenerColumnProfiles: () =>
+    request<ScreenerColumnProfiles>('/api/settings/preferences/screener-column-profiles', { quiet: true }),
+  updateScreenerColumnProfiles: (data: ScreenerColumnProfiles) =>
+    request<{ revision: string }>('/api/settings/preferences/screener-column-profiles', {
+      method: 'PUT', body: JSON.stringify(data), quiet: true,
+    }),
   screenerResultColumns: () =>
     request<{ columns: any[] | null }>('/api/settings/preferences/screener-result-columns'),
   updateScreenerResultColumns: (columns: any[]) =>
@@ -3615,12 +3680,13 @@ export const api = {
   redetectCapabilities: () =>
     request<CapabilitiesResponse>('/api/capabilities/redetect', { method: 'POST' }),
 
-  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string, signal?: AbortSignal) =>
+  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string, signal?: AbortSignal, compact = false) =>
     request<KlineDailyResponse>(
       (dateRange
         ? `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
         : `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`)
-      + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : ''),
+      + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : '')
+      + (compact ? '&compact=true' : ''),
       signal ? { signal } : undefined,
     ),
   klineDailyLatest: (symbol: string) =>
@@ -3669,7 +3735,7 @@ export const api = {
       `/api/kline/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${live ? '&live=1' : ''}`,
       signal ? { signal } : undefined,
     ),
-  klineMinuteRange: (symbol: string, days = 10, signal?: AbortSignal) =>
+  klineMinuteRange: (symbol: string, days = 10, signal?: AbortSignal, asOf?: string) =>
     request<{
       symbol: string
       name?: string
@@ -3678,7 +3744,7 @@ export const api = {
       sessions: MinuteKlineSession[]
       source: 'local' | 'none'
     }>(
-      `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}`,
+      `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}${asOf ? `&as_of=${encodeURIComponent(asOf)}` : ''}`,
       signal ? { signal } : undefined,
     ),
   indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }) =>
@@ -3693,15 +3759,18 @@ export const api = {
         ? `/api/index/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
         : `/api/index/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`,
     ),
-  indexMinute: (symbol: string, date?: string) =>
+  indexMinute: (symbol: string, date?: string, opts?: { equalWeight?: boolean }) =>
     request<{
       symbol: string
       name?: string
       date: string | null
       rows: MinuteKlineRow[]
       source?: string
+      equal_weight_enabled?: boolean
+      equal_weight_rows?: Array<{ datetime: string; pct: number }>
+      prev_close?: number | null
     }>(
-      `/api/index/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}`,
+      `/api/index/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${opts?.equalWeight ? '&equal_weight=true' : ''}`,
     ),
   syncIndexInstruments: () =>
     request<{ status: string; count: number }>('/api/index/sync_instruments', { method: 'POST' }),
@@ -3892,6 +3961,10 @@ export const api = {
     )
     return { presets: data.strategies, load_errors: data.load_errors, legacy_migration: data.legacy_migration }
   },
+  screenerResultExt: (symbols: string[], asOf: string, extColumns: string) =>
+    request<{ values: Record<string, Record<string, unknown>> }>('/api/screener/result-ext', {
+      method: 'POST', body: JSON.stringify({ symbols, as_of: asOf, ext_columns: extColumns }), quiet: true,
+    }),
   screenerRunPreset: (strategy_id: string, pool?: string[], asOf?: string, extColumns?: string, assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', ensure = false) =>
     request<ScreenerResult>('/api/screener/run_preset', {
       method: 'POST',
@@ -4263,6 +4336,7 @@ export const api = {
     asset_type?: 'stock' | 'etf' | 'index'
     minute_fill?: boolean
     price_basis?: BacktestPriceBasis
+    audit_future_leak?: boolean
   }) =>
     request<StrategyBacktestResult>('/api/backtest/strategy/run', {
       method: 'POST',
@@ -4612,11 +4686,15 @@ export const api = {
     return request<ExtDataConfig>('/api/ext-data/config/import', { method: 'POST', body, quiet: true })
   },
 
-  extDataUpload: (id: string, file: File, snapshotDate?: string) => {
+  extDataUpload: (id: string, file: File, snapshotDate?: string, dateCol?: string) => {
     const fd = new FormData()
     fd.append('file', file)
-    return request<{ status: string; rows: number; date: string }>(
-      `/api/ext-data/${id}/upload${snapshotDate ? `?snapshot_date=${snapshotDate}` : ''}`,
+    const params = new URLSearchParams()
+    if (snapshotDate) params.set('snapshot_date', snapshotDate)
+    if (dateCol) params.set('date_col', dateCol)
+    const qs = params.toString()
+    return request<{ status: string; rows: number; date: string; dates?: string[]; partitions?: number }>(
+      `/api/ext-data/${id}/upload${qs ? `?${qs}` : ''}`,
       { method: 'POST', body: fd },
     )
   },
@@ -4683,7 +4761,7 @@ export const api = {
     ),
 
   extDataPullTest: (id: string, timeoutSeconds?: number) =>
-    request<{ status: string; total_rows: number; preview: Record<string, unknown>[]; has_symbol: boolean }>(
+    request<{ status: string; total_rows: number; preview: Record<string, unknown>[]; has_symbol: boolean; message?: string }>(
       `/api/ext-data/${id}/pull/test`,
       { method: 'POST', timeoutMs: extPullTimeoutMs(timeoutSeconds) },
     ),
